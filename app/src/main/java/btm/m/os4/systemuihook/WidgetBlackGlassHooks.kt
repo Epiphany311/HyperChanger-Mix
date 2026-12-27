@@ -110,9 +110,22 @@ internal class WidgetBlackGlassHooks(
         Collections.synchronizedMap(WeakHashMap<android.graphics.Bitmap, BitmapStat>())
 
     fun install(loader: ClassLoader, preferences: SharedPreferences) {
-        if (installed) return
+        if (installed) {
+            android.util.Log.i("HcDiag", "[WidgetGlass] install() skipped: already installed")
+            return
+        }
         installed = true
+        android.util.Log.i("HcDiag", "[WidgetGlass] install() begin loader=${loader.javaClass.name}")
         refresh(preferences)
+        runCatching {
+            android.util.Log.i(
+                "HcDiag",
+                "[WidgetGlass] refresh enabled=$enabled " +
+                    "androidGlass=${preferences.getBoolean("widgets_v1_android_glass", false)} " +
+                    "assistant=${preferences.getBoolean("widget_glass_assistant_v1_enabled", false)} " +
+                    "useGlobal=${preferences.getBoolean("widget_glass_assistant_v1_use_global", false)}",
+            )
+        }
         preferences.registerOnSharedPreferenceChangeListener { _, key ->
             if (key == null ||
                 key.startsWith(WIDGET_SETTINGS_PREFIX) ||
@@ -245,6 +258,11 @@ internal class WidgetBlackGlassHooks(
             "WidgetGlass",
             "host discovered reason=$reason class=${host.javaClass.name} " +
                 "size=${host.width}x${host.height} pkg=${runCatching { host.context.packageName }.getOrNull()}",
+        )
+        android.util.Log.i(
+            "HcDiag",
+            "[WidgetGlass] host discovered reason=$reason class=${host.javaClass.name} " +
+                "size=${host.width}x${host.height} attached=${host.isAttachedToWindow}",
         )
         schedule(host, reason)
         runCatching {
@@ -895,11 +913,20 @@ internal class WidgetBlackGlassHooks(
                     .append(" density=").append(host.resources.displayMetrics.densityDpi)
                     .append(" pkg=").append(host.context.packageName).append('\n')
             }
+            runCatching {
+                val root = host.rootView
+                sb.append("root=").append(root?.javaClass?.name)
+                    .append(" ").append(root?.width).append('x').append(root?.height).append('\n')
+            }
             val parents = generateSequence(host.parent as? View) { it.parent as? View }
-                .take(4)
-                .map {
-                    "${it.javaClass.name}(${it.width}x${it.height}," +
-                        "bg=${bgDesc(it.background)},fg=${bgDesc(foregroundOf(it))})"
+                .take(12)
+                .map { p ->
+                    val isFlutterPv = p.javaClass.name.contains("flutter", true) ||
+                        p.javaClass.name.contains("platformview", true) ||
+                        p.javaClass.simpleName.contains("PlatformView", true)
+                    val pvTag = if (isFlutterPv) " <<FLUTTER-PV" else ""
+                    "${p.javaClass.name}(${p.width}x${p.height}," +
+                        "bg=${bgDesc(p.background)},fg=${bgDesc(foregroundOf(p))}$pvTag)"
                 }
                 .toList()
             sb.append("parents=").append(parents).append('\n')

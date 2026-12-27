@@ -38,7 +38,7 @@ import java.util.concurrent.Executors
  */
 object DesktopProbe {
     private const val FILE_NAME = "HyperChanger-desktop-probe.txt"
-    private const val BUILD_TAG = "DesktopProbe/widget5"
+    private const val BUILD_TAG = "DesktopProbe/widget9"
 
     private val io = Executors.newSingleThreadExecutor { r ->
         Thread(r, "hc-desktop-probe").apply { isDaemon = true }

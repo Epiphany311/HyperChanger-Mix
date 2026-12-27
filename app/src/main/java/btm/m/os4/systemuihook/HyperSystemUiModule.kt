@@ -175,6 +175,105 @@ private const val CONTROL_CENTER_POWER_PATH =
 private val gestureMaterialOverlays = Collections.synchronizedMap(WeakHashMap<View, View>())
 
 class HyperSystemUiModule : XposedModule() {
+
+    private val homeFallbackHooked = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val homeGlassFallbackInstalled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * 不依赖 onPackageLoaded 的桌面兜底：hook Application.onCreate（基类，所有进程必经），
+     * 仅在 com.miui.home 主进程用其 classLoader 安装小组件玻璃 hook。
+     * 后台线程注册以避开模块构造期 XposedInterface 尚未注入的时序；注册晚于 onCreate 时
+     * 主动取 currentApplication 补装。所有逻辑 runCatching 包裹，绝不影响目标进程启动。
+     */
+    private fun startHomeEntryFallback() {
+        if (!homeFallbackHooked.compareAndSet(false, true)) return
+        // 明确是其它应用进程时直接跳过，把全局 hook 影响降到最低；读不到进程名则保守继续。
+        val cmdline = runCatching {
+            java.io.File("/proc/self/cmdline").readBytes().toString(Charsets.UTF_8)
+                .trimEnd('\u0000').trim()
+        }.getOrNull()
+        if (cmdline != null && cmdline != "com.miui.home") {
+            android.util.Log.i("HcDiag", "[HomeFallback] skip non-home proc=$cmdline")
+            return
+        }
+        // 先在模块加载线程同步注册：XposedInterface 通常在该线程已注入，且早于 Application.onCreate。
+        if (tryRegisterHomeOnCreateHook()) {
+            installIfHomeAlreadyCreated()
+            return
+        }
+        // 注册失败（interface 延迟注入 / 线程上下文）：后台重试，最多约 8 秒。
+        Thread({
+            var attempt = 0
+            while (attempt < 40) {
+                attempt++
+                if (tryRegisterHomeOnCreateHook()) {
+                    installIfHomeAlreadyCreated()
+                    return@Thread
+                }
+                try {
+                    Thread.sleep(200)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+            }
+            android.util.Log.e("HcDiag", "[HomeFallback] gave up registering Application.onCreate hook")
+        }, "hc-home-entry-fallback").apply { isDaemon = true }.start()
+    }
+
+    private fun installIfHomeAlreadyCreated() {
+        runCatching {
+            val app = currentApplicationForFallback()
+            if (app != null && app.packageName == "com.miui.home") {
+                android.util.Log.i("HcDiag", "[HomeFallback] app already created, installing directly")
+                installHomeWidgetGlassFallback(app)
+            }
+        }
+    }
+
+    private fun tryRegisterHomeOnCreateHook(): Boolean = runCatching {
+        val onCreate = android.app.Application::class.java.getDeclaredMethod("onCreate")
+        hookDeoptimized(onCreate)
+            .setExceptionMode(ExceptionMode.PROTECTIVE)
+            .setId("hc9-home-app-oncreate-fallback")
+            .intercept { chain ->
+                val result = chain.proceed()
+                runCatching {
+                    val app = chain.thisObject as? android.app.Application
+                    if (app != null && app.packageName == "com.miui.home") {
+                        installHomeWidgetGlassFallback(app)
+                    }
+                }
+                result
+            }
+        android.util.Log.i("HcDiag", "[HomeFallback] Application.onCreate hook registered")
+        true
+    }.onFailure { error ->
+        android.util.Log.e("HcDiag", "[HomeFallback] register Application.onCreate hook failed", error)
+    }.getOrDefault(false)
+
+    private fun currentApplicationForFallback(): android.app.Application? = runCatching {
+        val at = Class.forName("android.app.ActivityThread")
+            .getMethod("currentActivityThread").invoke(null)
+        at?.javaClass?.getMethod("currentApplication")?.invoke(at) as? android.app.Application
+    }.getOrNull()
+
+    private fun installHomeWidgetGlassFallback(app: android.app.Application) {
+        if (!homeGlassFallbackInstalled.compareAndSet(false, true)) return
+        runCatching {
+            android.util.Log.i(
+                "HcDiag",
+                "[HomeFallback] installWidgetBlackGlassHooks begin pkg=${app.packageName} " +
+                    "cl=${app.classLoader.javaClass.name} proc=${android.app.Application.getProcessName()}",
+            )
+            val preferences = getRemotePreferences(REMOTE_PREFERENCE_GROUP)
+            othersHooks.installWidgetBlackGlassHooks(app.classLoader, preferences)
+            android.util.Log.i("HcDiag", "[HomeFallback] installWidgetBlackGlassHooks returned")
+        }.onFailure { error ->
+            homeGlassFallbackInstalled.set(false)
+            android.util.Log.e("HcDiag", "[HomeFallback] installWidgetBlackGlassHooks FAILED", error)
+        }
+    }
+
     private val controlCenterTopButtonsPlacement = ControlCenterTopButtonsPlacement()
     private val controlCenterHooks by lazy {
         ControlCenterHooks(
@@ -249,6 +348,23 @@ class HyperSystemUiModule : XposedModule() {
             settingsResourcesLock = HyperSystemUiModule::class.java,
             logTag = TAG,
         )
+    }
+
+    init {
+        // widget9: placed after property initializers so the fallback can safely touch
+        // othersHooks. On the HyperOS4 tablet launcher (Flutter + Rust "HyperOS Runtime",
+        // com.miui.home 8.01.03.343) LSPosed loads the module native libs but the libxposed
+        // onPackageLoaded callback may never fire for the home process, so the Java widget
+        // glass hooks are never installed. This heartbeat proves the entry class was loaded,
+        // and the Application.onCreate fallback below guarantees installation regardless.
+        runCatching {
+            android.util.Log.i(
+                "HcDiag",
+                "[ModuleInit] build=widget9 class=${javaClass.name} " +
+                    "proc=${runCatching { android.app.Application.getProcessName() }.getOrNull()}",
+            )
+        }
+        startHomeEntryFallback()
     }
 
 
@@ -1097,6 +1213,15 @@ class HyperSystemUiModule : XposedModule() {
 
 
     override fun onPackageLoaded(param: PackageLoadedParam) {
+        // widget9: raw heartbeat on the very first statement, independent of SidebarDiagFile
+        // (which buffers / relays and could be lost in the HyperOS Runtime launcher process).
+        runCatching {
+            android.util.Log.i(
+                "HcDiag",
+                "[ProcEnterRaw] build=widget9 pkg=${param.packageName} " +
+                    "proc=${runCatching { android.app.Application.getProcessName() }.getOrNull()}",
+            )
+        }
         // Unconditional injection heartbeat BEFORE any safety gate: distinguishes
         // "LSPosed scope never injected this process" (no ProcEnter line) from
         // "injected but blocked by module safety policy" (ProcEnter present, no later hooks).
@@ -1279,8 +1404,11 @@ class HyperSystemUiModule : XposedModule() {
                 btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.ERROR, TAG, "Could not sync native desktop recents config", error)
             }
             runCatching {
+                android.util.Log.i("HcDiag", "[HomePkg] onPackageLoaded home branch -> installWidgetBlackGlassHooks")
                 othersHooks.installWidgetBlackGlassHooks(param.defaultClassLoader, getRemotePreferences(REMOTE_PREFERENCE_GROUP))
+                android.util.Log.i("HcDiag", "[HomePkg] installWidgetBlackGlassHooks returned")
             }.onFailure { error ->
+                android.util.Log.e("HcDiag", "[HomePkg] installWidgetBlackGlassHooks FAILED", error)
                 btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.ERROR, TAG, "Could not install widget black-glass hooks", error)
             }
             return
