@@ -493,12 +493,13 @@ internal class LockscreenClockGlassHooks(private val module: HyperSystemUiModule
             val renderer = ClockGlassRenderer(
                 loader = loader,
                 opticsProvider = { currentGlassSettings(observedContext, prefs).toOptics() },
+                report = {
+                    HookModuleLogger.log(module, ModuleLog.WARN, "ClockGlass", "Cannot apply clock glass", it)
+                },
                 globalGlassProvider = {
                     resolveGlobalGlass(currentGlassSettings(observedContext, prefs))
                 },
-            ) {
-                HookModuleLogger.log(module, ModuleLog.WARN, "ClockGlass", "Cannot apply clock glass", it)
-            }
+            )
             renderer.install(::enabled, ::bind)
             renderers.add(renderer)
         }
