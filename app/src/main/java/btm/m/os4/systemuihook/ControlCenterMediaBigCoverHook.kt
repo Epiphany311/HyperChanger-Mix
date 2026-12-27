@@ -54,6 +54,8 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
     private val panelStates = WeakHashMap<View, PanelState>()
     private val headerToContent = WeakHashMap<View, WeakReference<View>>()
     private val activeAnimators = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
+    // Diagnostic: evaluate each detail content instance at most once to avoid layout-log spam.
+    private val loggedEligibility = Collections.newSetFromMap(WeakHashMap<View, Boolean>())
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val colorWorker by lazy {
         Executors.newSingleThreadExecutor { task ->
@@ -276,6 +278,13 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
                 DETAIL_CONTENT_LAND -> hookDetailContentLand(clazz)
                 DETAIL_HEADER -> hookDetailHeader(clazz)
             }
+        }.onSuccess {
+            HookModuleLogger.log(
+                module,
+                Log.INFO,
+                "HyperChanger",
+                "cc-media-big-cover target class processed: ${clazz.name}",
+            )
         }.onFailure { error ->
             installed.remove(clazz)
             HookModuleLogger.log(
@@ -2173,18 +2182,42 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
     }
 
     private fun shouldUseBigCover(content: View): Boolean {
-        if (!isVerticalEligible(content.context)) return false
-        if (content is LinearLayout && content.orientation != LinearLayout.VERTICAL) return false
-        return true
+        val orientationEligible = isVerticalEligible(content.context)
+        val verticalLinearLayout =
+            !(content is LinearLayout && content.orientation != LinearLayout.VERTICAL)
+        val result = orientationEligible && verticalLinearLayout
+        if (loggedEligibility.add(content)) {
+            val config = content.context.resources.configuration
+            val metrics = content.resources.displayMetrics
+            val widthDp = (metrics.widthPixels / metrics.density.coerceAtLeast(1f)).toInt()
+            val heightDp = (metrics.heightPixels / metrics.density.coerceAtLeast(1f)).toInt()
+            HookModuleLogger.log(
+                module,
+                Log.INFO,
+                "HyperChanger",
+                "cc-media-big-cover evaluate content=${content.javaClass.name} " +
+                    "orient=${config.orientation} sizeDp=${widthDp}x${heightDp} " +
+                    "orientationEligible=$orientationEligible " +
+                    "verticalLinearLayout=$verticalLinearLayout use=$result",
+            )
+        }
+        return result
     }
 
     private fun isVerticalEligible(context: Context): Boolean {
         val config = context.resources.configuration
-        if (config.orientation == Configuration.ORIENTATION_LANDSCAPE) return false
         val metrics = context.resources.displayMetrics
         // Avoid tiny flip outer screens where a large vertical cover cannot fit.
         val heightDp = metrics.heightPixels / metrics.density.coerceAtLeast(1f)
         val widthDp = metrics.widthPixels / metrics.density.coerceAtLeast(1f)
+        if (config.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            // Phones in landscape (height usually 360-480dp) and small flip outer screens stay on
+            // the stock landscape layout. Large tablets / inner folds such as the pad
+            // 3200x2136 @440dpi (777x1164dp) have enough height for the vertical card, so allow
+            // them. The vertical LinearLayout guard in shouldUseBigCover still leaves a dedicated
+            // horizontal landscape detail content untouched until it gets its own layout.
+            return heightDp >= 560f && widthDp >= 800f
+        }
         return heightDp >= 560f && widthDp >= 300f
     }
 
