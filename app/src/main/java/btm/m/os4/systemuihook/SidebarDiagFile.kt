@@ -47,6 +47,9 @@ internal object SidebarDiagFile {
             append(ts).append(" [").append(tag).append("] ").append(message)
             if (error != null) append('\n').append(android.util.Log.getStackTraceString(error))
         }
+        // 同步进 logcat，便于 adb logcat / 日志 App 直接观察（文件与跨进程 relay 之外的兜底）。
+        runCatching { android.util.Log.i("HcDiag", "[$tag] $message") }
+        if (error != null) runCatching { android.util.Log.e("HcDiag", "[$tag] $message", error) }
         if (!buffer.offer(line)) {
             buffer.poll()
             buffer.offer(line)

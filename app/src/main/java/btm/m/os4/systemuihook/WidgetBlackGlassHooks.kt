@@ -3,6 +3,7 @@ package btm.m.os4.systemuihook
 
 import android.content.ComponentName
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
@@ -58,6 +59,16 @@ internal class WidgetBlackGlassHooks(
     )
     /** 每个接管 View 的卡片角色（ROOT 主底 / CHILD 内部子卡），用于深浅色差异化 alpha。 */
     private val managedRole = Collections.synchronizedMap(WeakHashMap<View, Role>())
+    /** 已接管的 foreground 前景层（部分 MIUI/平板卡片用 foreground 画圆角底色）。 */
+    private val managedFgViews = Collections.synchronizedSet(
+        Collections.newSetFromMap(WeakHashMap<View, Boolean>()),
+    )
+    /** 已通过 addView 兜底发现并调度的 host，避免重复触发。 */
+    private val seenHosts = Collections.synchronizedSet(
+        Collections.newSetFromMap(WeakHashMap<View, Boolean>()),
+    )
+    /** 已按运行时具体类补 hook 过覆写回调的 host Class。 */
+    private val hostClassHooked = Collections.synchronizedSet(HashSet<Class<*>>())
 
     // 深色玻璃：主底对齐系统 grad#731a1a1b(alpha≈115)，内部搜索框/按钮等子卡略透。
     private val darkRootAlpha = 115
@@ -187,6 +198,9 @@ internal class WidgetBlackGlassHooks(
                 }
         }
 
+        // 平板 launcher 可能使用自研 AppWidgetHostView 子类（甚至覆写回调不调 super），
+        // 先用 addView 兜底发现宿主，再按运行时具体类补 hook 覆写方法。
+        installHostDiscoveryHooks()
         // RemoteViews 每次刷新都会重新 setBackground / setImageDrawable，把半透明底画回不透明；
         // 对已接管的背景 View 即时重新压制，避免“改完又被系统恢复”。
         installRestoreHooks()
@@ -195,6 +209,63 @@ internal class WidgetBlackGlassHooks(
             "WidgetGlass",
             "installed process=${runCatching { android.app.Application.getProcessName() }.getOrNull()} enabled=$enabled",
         )
+    }
+
+    /**
+     * 兜底发现桌面/负一屏里真正承载小部件的宿主：部分平板 launcher 用自研
+     * AppWidgetHostView 子类并覆写 updateAppWidget/onViewAdded，框架基类 hook 不触发。
+     * 这里 hook ViewGroup.addView（宿主加入窗口的必经之路），仅在 child 是
+     * AppWidgetHostView 时做 O(1) 判定，随后按其运行时类补 hook 被覆写的方法。
+     */
+    private fun installHostDiscoveryHooks() {
+        runCatching {
+            ViewGroup::class.java.declaredMethods.filter { it.name == "addView" }.forEach { m ->
+                hookDeoptimized(m)
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .setId("widget-black-glass:addview:${m.parameterCount}")
+                    .intercept { chain ->
+                        val result = chain.proceed()
+                        if (enabled) {
+                            runCatching {
+                                val child = chain.args.firstOrNull() as? View
+                                if (child is android.appwidget.AppWidgetHostView) {
+                                    discoverHost(child, "addview")
+                                }
+                            }
+                        }
+                        result
+                    }
+            }
+        }.onFailure { log("addView discovery hook unavailable", it) }
+    }
+
+    private fun discoverHost(host: View, reason: String) {
+        if (!seenHosts.add(host)) return
+        SidebarDiagFile.append(
+            "WidgetGlass",
+            "host discovered reason=$reason class=${host.javaClass.name} " +
+                "size=${host.width}x${host.height} pkg=${runCatching { host.context.packageName }.getOrNull()}",
+        )
+        schedule(host, reason)
+        runCatching {
+            val cls = host.javaClass
+            if (!hostClassHooked.add(cls)) return@runCatching
+            listOf("updateAppWidget", "onViewAdded").forEach { name ->
+                cls.declaredMethods.filter { it.name == name }.forEach { m ->
+                    if (!hookedMethods.add(m)) return@forEach
+                    hookDeoptimized(m)
+                        .setExceptionMode(ExceptionMode.PROTECTIVE)
+                        .setId("widget-black-glass:subclass:${cls.simpleName}:$name:${m.parameterCount}")
+                        .intercept { chain ->
+                            val result = chain.proceed()
+                            if (enabled) {
+                                (chain.thisObject as? View)?.let { schedule(it, "subclass-$name") }
+                            }
+                            result
+                        }
+                }
+            }
+        }
     }
 
     /**
@@ -224,6 +295,19 @@ internal class WidgetBlackGlassHooks(
                         ?.let { reapplyDrawable(it) }
                     result
                 }
+            // 部分 MIUI/平板卡片用 foreground 画圆角底色，RemoteViews 刷新会重置它，同样恢复。
+            runCatching {
+                val setFg = viewCls.getMethod("setForeground", Drawable::class.java)
+                hookDeoptimized(setFg)
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .setId("widget-black-glass:restore-fg")
+                    .intercept { chain ->
+                        val result = chain.proceed()
+                        (chain.thisObject as? View)?.takeIf { managedFgViews.contains(it) }
+                            ?.let { reapplyForeground(it) }
+                        result
+                    }
+            }
             val imageCls = android.widget.ImageView::class.java
             listOf(
                 imageCls.getMethod("setImageDrawable", Drawable::class.java),
@@ -326,7 +410,10 @@ internal class WidgetBlackGlassHooks(
             synchronized(set) {
                 set.forEach { v ->
                     if (!v.isAttachedToWindow) return@forEach
-                    if (managedImageViews.contains(v)) reapplyImage(v) else reapplyDrawable(v)
+                    // 同一 View 可能同时持有 background / foreground / 图片 src，需分别恢复。
+                    if (managedFgViews.contains(v)) reapplyForeground(v)
+                    if (managedImageViews.contains(v)) reapplyImage(v)
+                    if (managedBgViews.contains(v)) reapplyDrawable(v)
                 }
             }
         }
@@ -373,8 +460,11 @@ internal class WidgetBlackGlassHooks(
             layers.forEach { layer ->
                 hostSet.add(layer.view)
                 val target = alphaFor(layer.role, layer.info)
-                if (layer.isImage) applyImageAlpha(layer.view, layer.role, target, layer.info)
-                else applyDrawableAlpha(layer.view, layer.role, target, layer.info)
+                when {
+                    layer.foreground -> applyForegroundAlpha(layer.view, layer.role, target, layer.info)
+                    layer.isImage -> applyImageAlpha(layer.view, layer.role, target, layer.info)
+                    else -> applyDrawableAlpha(layer.view, layer.role, target, layer.info)
+                }
             }
 
             // 模糊只挂在“主背景根”和 host 上一次：对内部子卡/父容器重复开窗口模糊会形成矩形方框。
@@ -458,6 +548,53 @@ internal class WidgetBlackGlassHooks(
         }
     }
 
+    /** 反射读取 View.foreground（API23+），避免 minSdk 限制；不存在时返回 null。 */
+    private fun foregroundOf(v: View): Drawable? = runCatching {
+        View::class.java.getMethod("getForeground").invoke(v) as? Drawable
+    }.getOrNull()
+
+    /** 把 foreground 底色降到目标 alpha，并登记防恢复。 */
+    private fun applyForegroundAlpha(v: View, role: Role, target: Int, info: BgInfo?) {
+        managedFgViews.add(v)
+        managedRole[v] = role
+        if (info != null && info.alpha <= target + 14) return
+        runCatching {
+            foregroundOf(v)?.mutate()?.let { it.alpha = target }
+            v.invalidate()
+        }
+    }
+
+    /** 系统重置 foreground 后，按角色与新底色明暗重新压到目标 alpha。 */
+    private fun reapplyForeground(v: View) {
+        runCatching {
+            val fg = foregroundOf(v) ?: return
+            val info = describeBackground(fg)
+            val target = alphaFor(managedRole[v] ?: Role.ROOT, info)
+            if (info != null && info.alpha > target + 14) {
+                fg.mutate().alpha = target
+                v.invalidate()
+            }
+        }
+    }
+
+    /**
+     * foreground 多为 ripple/高亮，只有解析出真实颜色或位图、且大面积铺满时才当作底色，
+     * 避免把空 ripple 或小图标前景误压。
+     */
+    private fun isCardForeground(info: BgInfo?, cover: Float, fullBleed: Boolean): Boolean {
+        if (info == null) return false
+        if (info.kind != "color" && info.kind != "bitmap") return false
+        if (info.alpha < 80) return false
+        return if (info.kind == "bitmap") fullBleed || cover >= 0.25f
+        else fullBleed || cover >= 0.40f
+    }
+
+    /** 框架/AndroidX 控件视为标准 View；其余厂商自定义 View 可能是自绘底色（仅诊断标记）。 */
+    private fun isFrameworkView(v: View): Boolean {
+        val n = v.javaClass.name
+        return n.startsWith("android.") || n.startsWith("androidx.") || n.startsWith("java.")
+    }
+
     /** 开启 MIUI 背景/视图模糊与窗口穿透模糊；不同 ROM 方法缺失时静默跳过。 */
     private fun applyBlur(v: View) {
         enablePassWindowBlur(v)
@@ -481,11 +618,15 @@ internal class WidgetBlackGlassHooks(
         val hostArea = hw.toLong() * hh
         val result = LinkedHashMap<String, BgLayer>()
 
-        fun add(view: View, isImage: Boolean, info: BgInfo?, fullBleed: Boolean) {
+        fun add(view: View, isImage: Boolean, info: BgInfo?, fullBleed: Boolean, isFg: Boolean = false) {
             if (info == null) return
-            val key = "${System.identityHashCode(view)}#$isImage"
+            val key = "${System.identityHashCode(view)}#$isImage#$isFg"
             if (result.containsKey(key)) return
-            result[key] = BgLayer(view, isImage, info, if (fullBleed) Role.ROOT else Role.CHILD)
+            result[key] = BgLayer(
+                view, isImage, info,
+                if (fullBleed) Role.ROOT else Role.CHILD,
+                isFg,
+            )
         }
 
         val queue = ArrayDeque<Pair<View, Int>>()
@@ -498,12 +639,19 @@ internal class WidgetBlackGlassHooks(
                 val area = view.width.toLong() * view.height
                 val cover = area.toFloat() / hostArea
                 val fullBleed = view.width >= hw * 0.85f && view.height >= hh * 0.85f
-                val bigEnough = cover >= 0.02f &&
-                    view.width >= hw * 0.18f && view.height >= hh * 0.10f
+                // 适度放宽内层黑卡/搜索框的面积门槛，让米家环境信息卡内部信息块也能半透明；
+                // 高饱和彩色小按钮仍由 isCardBackground 的饱和保护跳过。
+                val bigEnough = cover >= 0.015f &&
+                    view.width >= hw * 0.14f && view.height >= hh * 0.08f
 
                 val bgInfo = describeBackground(view.background)
                 if (bigEnough && isCardBackground(bgInfo, cover, fullBleed, false)) {
                     add(view, false, bgInfo, fullBleed)
+                }
+                // MIUI/平板卡片常用 foreground 画圆角实心底（绘制在内容之上），单独识别。
+                val fgInfo = describeBackground(foregroundOf(view))
+                if (bigEnough && isCardForeground(fgInfo, cover, fullBleed)) {
+                    add(view, false, fgInfo, fullBleed, true)
                 }
                 if (view is android.widget.ImageView && view.drawable != null) {
                     val imgInfo = describeBackground(view.drawable)
@@ -562,6 +710,7 @@ internal class WidgetBlackGlassHooks(
         val isImage: Boolean,
         val info: BgInfo?,
         val role: Role,
+        val foreground: Boolean = false,
     )
 
     private data class BgInfo(
@@ -734,7 +883,26 @@ internal class WidgetBlackGlassHooks(
             sb.append("==== widget host dump reason=").append(reason).append(" ====\n")
             sb.append("host=").append(host.javaClass.name)
                 .append(" size=").append(host.width).append('x').append(host.height)
-                .append(" bg=").append(bgDesc(host.background)).append('\n')
+                .append(" bg=").append(bgDesc(host.background))
+                .append(" fg=").append(bgDesc(foregroundOf(host))).append('\n')
+
+            runCatching {
+                val cfg = host.resources.configuration
+                val night = (cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                    Configuration.UI_MODE_NIGHT_YES
+                sb.append("config night=").append(night)
+                    .append(" sw=").append(cfg.smallestScreenWidthDp).append("dp")
+                    .append(" density=").append(host.resources.displayMetrics.densityDpi)
+                    .append(" pkg=").append(host.context.packageName).append('\n')
+            }
+            val parents = generateSequence(host.parent as? View) { it.parent as? View }
+                .take(4)
+                .map {
+                    "${it.javaClass.name}(${it.width}x${it.height}," +
+                        "bg=${bgDesc(it.background)},fg=${bgDesc(foregroundOf(it))})"
+                }
+                .toList()
+            sb.append("parents=").append(parents).append('\n')
 
             var provider: ComponentName? = runCatching {
                 val field = host.javaClass.getDeclaredField("mAppWidgetInfo").apply { isAccessible = true }
@@ -774,9 +942,15 @@ internal class WidgetBlackGlassHooks(
             .append(" vis=").append(view.visibility)
             .append(" a=").append(String.format(Locale.US, "%.2f", view.alpha))
             .append(" bg=").append(bgDesc(view.background))
+        foregroundOf(view)?.let { sb.append(" fg=").append(bgDesc(it)) }
         if (view is android.widget.ImageView && view.drawable != null) {
             sb.append(" img=").append(bgDesc(view.drawable))
                 .append(" imgA=").append(view.imageAlpha)
+        }
+        if (view.isClickable) sb.append(" clk=1")
+        // 无 background/foreground 的厂商自定义 View 可能在 onDraw 里自绘黑底（仅标记，不盲 hook）。
+        if (view.background == null && foregroundOf(view) == null && !isFrameworkView(view)) {
+            sb.append(" SELF-DRAW?")
         }
         if (idName != null) sb.append(" id=").append(idName)
         sb.append('\n')
