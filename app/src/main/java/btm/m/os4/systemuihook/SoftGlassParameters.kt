@@ -82,6 +82,34 @@ internal fun tuneSoftGlass(
     }
 }
 
+/**
+ * Clock MiGlass recipes share the same 42 slots as the unified soft-glass material, but the
+ * clock's baseline values and ranges differ (highlight slot 28 starts at 6f and thickness
+ * slot 21 at 200f, versus the notification bounds). Apply the same percentage adjustments
+ * without the notification-specific coercions, and skip zero-valued slots: the default
+ * darker=-100 adjustment must not write a negative value into a slot the clock leaves at
+ * zero. A zero delta leaves every slot untouched, so the default clock recipe is unchanged.
+ */
+internal fun tuneClockGlass(original: FloatArray, settings: SoftGlassSettings): FloatArray {
+    if (!settings.enabled || !hasSoftGlassRecipe(original)) return original
+    return original.copyOf().apply {
+        softGlassParameters.forEach { definition ->
+            val selected = (settings.adjustments[definition.key] ?: 0)
+                .coerceIn(definition.adjustmentRange)
+            val delta = if (definition.key == "edge_feather") -selected else selected
+            if (delta == 0) return@forEach
+            val base = this[definition.slot]
+            if (!base.isFinite() || base == 0f) return@forEach
+            var adjusted = base * (1f + delta / 100f)
+            // Brightness slots are signed; every other material slot stays non-negative.
+            if (definition.key != "brightness" && definition.key != "background_brightness") {
+                adjusted = adjusted.coerceAtLeast(0f)
+            }
+            if (adjusted.isFinite()) this[definition.slot] = adjusted
+        }
+    }
+}
+
 /** Collapse the previous two controls into one inverted reflection adjustment. */
 internal fun migrateSoftGlassFeather(reflection: Int, oldFeather: Int = 0): Int {
     val reflectScale = 1f + reflection.coerceIn(-100, 200) / 100f

@@ -12557,6 +12557,34 @@ private fun LockSectionPage(
                     },
                 )
                 SwitchPreference(
+                    title = tr("lockscreen_clock_glass_use_global", "标准玻璃使用全局柔光参数"),
+                    summary = tr(
+                        "lockscreen_clock_glass_use_global_summary",
+                        "开启后，锁屏大时钟的标准“玻璃”材质（折射、高光、明暗、饱和、边缘等）跟随“柔光玻璃参数”统一调节，时钟编辑器内的折射/高光滑块将停用；关闭后可在时钟效果中单独调节。液态玻璃材质不受影响。需在柔光玻璃参数页开启全局柔光总开关后才会生效，未开启时仍使用时钟本地参数。",
+                    ),
+                    checked = clockGlassRefractionSettings.useGlobal,
+                    onCheckedChange = { value ->
+                        clockGlassRefractionStore.update(clockHorizontalService) {
+                            it.copy(useGlobal = value)
+                        }
+                        clockGlassRefractionSettings = clockGlassRefractionStore.settings
+                    },
+                )
+                AnimatedVisibility(
+                    visible = clockGlassRefractionSettings.useGlobal,
+                    enter = fadeIn(tween(180)) + scaleIn(tween(180), initialScale = .96f),
+                    exit = fadeOut(tween(140)) + scaleOut(tween(140), targetScale = .96f),
+                ) {
+                    SharedViewArrowPreference(
+                        title = tr("lockscreen_clock_glass_global_params", "调整全局柔光玻璃参数"),
+                        summary = tr(
+                            "lockscreen_clock_glass_global_params_summary",
+                            "打开柔光玻璃参数页，统一调整折射、高光与材质细节",
+                        ),
+                        onClick = { open(PageId.SOFT_GLASS_PARAMETERS) },
+                    )
+                }
+                SwitchPreference(
                     title = tr("去除时钟的水平位置移动限制", "去除时钟的水平位置移动限制"),
                     checked = clockHorizontalEnabled,
                     onCheckedChange = { value ->

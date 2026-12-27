@@ -4175,6 +4175,10 @@
   "lockscreenClockLiquidGlassTitle": "Liquid Glass",
   "lockscreen_clock_liquid_glass": "Liquid Glass clock",
   "lockscreen_clock_liquid_glass_summary": "When enabled, adds a separate Liquid Glass effect option alongside the original Glass effect in the lockscreen clock editor, with transparency, refraction, and highlight sliders",
+  "lockscreen_clock_glass_use_global": "Use global soft-glass parameters for standard glass",
+  "lockscreen_clock_glass_use_global_summary": "When on, the standard Glass material of the lockscreen big clock follows the unified Soft Glass parameters (refraction, highlight, brightness, saturation, edges and more); the refraction/highlight sliders in the clock editor are disabled. Turn off to adjust them separately. The Liquid Glass material is unaffected. Requires the global Soft Glass master switch to be enabled, otherwise the local clock parameters are used.",
+  "lockscreen_clock_glass_global_params": "Adjust global soft-glass parameters",
+  "lockscreen_clock_glass_global_params_summary": "Open the Soft Glass parameters page to tune refraction, highlight and material details uniformly",
   "lockscreen_clock_tilt_3d": "3D Tilted Clock",
   "lockscreen_clock_tilt_3d_summary": "Enables the 3D Tilted Clock hook and injects the 3D Tilted Clock switch and angle sliders into the system Lockscreen Clock Editor's Font tab without changing per-wallpaper states."
 }

@@ -21,6 +21,7 @@ internal class ClockGlassRenderer(
     loader: ClassLoader,
     private val opticsProvider: () -> ClockGlassOptics = { ClockGlassOptics() },
     private val report: (Throwable) -> Unit,
+    private val globalGlassProvider: () -> SoftGlassSettings? = { null },
 ) {
     private val controller = loader.loadClass("com.miui.clock.MiuiClockController")
     private val clock = loader.loadClass("com.miui.clock.MiuiClockController\$IClockView")
@@ -198,19 +199,25 @@ internal class ClockGlassRenderer(
         val color = (if (minute) secondary else primary).invoke(info) as Int
         val auto = (if (minute) autoSecondary else autoPrimary).invoke(info) == true
         val opacity = (transparency?.invoke(info) ?: transparencyField?.get(info)) as? Float
-        return GLASS.copyOf().apply {
-            this[11] = Color.red(color) / 255f
-            this[12] = Color.green(color) / 255f
-            this[13] = Color.blue(color) / 255f
-            this[14] = if (auto) 0f else 0.5f
-            if (opacity != null && opacity in 0f..1f) {
-                this[5] = 1f + opacity * 0.5f
-                this[17] = 1.5f - opacity * 1.1f
-            }
-            val optics = opticsProvider()
-            this[28] = optics.highlight
-            this[32] = optics.refractionIor
+        val base = GLASS.copyOf()
+        base[11] = Color.red(color) / 255f
+        base[12] = Color.green(color) / 255f
+        base[13] = Color.blue(color) / 255f
+        base[14] = if (auto) 0f else 0.5f
+        if (opacity != null && opacity in 0f..1f) {
+            base[5] = 1f + opacity * 0.5f
+            base[17] = 1.5f - opacity * 1.1f
         }
+        // When the global soft-glass recipe owns the clock material, the unified
+        // percentage adjustments replace the local refraction/highlight absolutes.
+        val global = globalGlassProvider()
+        if (global != null) {
+            return tuneClockGlass(base, global)
+        }
+        val optics = opticsProvider()
+        base[28] = optics.highlight
+        base[32] = optics.refractionIor
+        return base
     }
 
     private fun timeMembers(root: View): Map<View, Boolean> {

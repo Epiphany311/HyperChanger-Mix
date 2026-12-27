@@ -36,6 +36,9 @@ internal const val KEY_LOCKSCREEN_CLOCK_LIQUID_GLASS_SELECTED = "lockscreen_cloc
 internal const val KEY_LOCKSCREEN_CLOCK_LIQUID_GLASS_SELECTED_SYSTEM = "hyperchanger_lockscreen_clock_liquid_glass_selected"
 internal const val LOCKSCREEN_CLOCK_LIQUID_GLASS_SELECTED_DEFAULT = false
 
+internal const val KEY_LOCKSCREEN_CLOCK_GLASS_USE_GLOBAL = "lockscreen_clock_glass_use_global"
+internal const val LOCKSCREEN_CLOCK_GLASS_USE_GLOBAL_DEFAULT = true
+
 internal data class ClockGlassOptics(
     val refractionIor: Float = LOCKSCREEN_CLOCK_GLASS_DEFAULT_IOR,
     val highlight: Float = LOCKSCREEN_CLOCK_GLASS_DEFAULT_HIGHLIGHT,
@@ -72,6 +75,7 @@ internal data class LockscreenClockGlassRefractionSettings(
     val shadowStrokeStrength: Int = LOCKSCREEN_CLOCK_SHADOW_STROKE_STRENGTH_DEFAULT,
     val liquidGlass: Boolean = LOCKSCREEN_CLOCK_LIQUID_GLASS_DEFAULT,
     val liquidGlassSelected: Boolean = LOCKSCREEN_CLOCK_LIQUID_GLASS_SELECTED_DEFAULT,
+    val useGlobal: Boolean = LOCKSCREEN_CLOCK_GLASS_USE_GLOBAL_DEFAULT,
 ) {
     val isLiquidGlassActive: Boolean
         get() = liquidGlass && liquidGlassSelected
@@ -120,6 +124,10 @@ internal fun readLockscreenClockGlassRefractionSettings(
     liquidGlassSelected = p.getBoolean(
         KEY_LOCKSCREEN_CLOCK_LIQUID_GLASS_SELECTED,
         LOCKSCREEN_CLOCK_LIQUID_GLASS_SELECTED_DEFAULT,
+    ),
+    useGlobal = p.getBoolean(
+        KEY_LOCKSCREEN_CLOCK_GLASS_USE_GLOBAL,
+        LOCKSCREEN_CLOCK_GLASS_USE_GLOBAL_DEFAULT,
     ),
 ).normalized()
 
@@ -170,6 +178,14 @@ internal fun completeLockscreenClockGlassRefractionPreset(values: JSONObject) {
             JSONObject()
                 .put("type", "boolean")
                 .put("value", LOCKSCREEN_CLOCK_LIQUID_GLASS_SELECTED_DEFAULT),
+        )
+    }
+    if (!values.has(KEY_LOCKSCREEN_CLOCK_GLASS_USE_GLOBAL)) {
+        values.put(
+            KEY_LOCKSCREEN_CLOCK_GLASS_USE_GLOBAL,
+            JSONObject()
+                .put("type", "boolean")
+                .put("value", LOCKSCREEN_CLOCK_GLASS_USE_GLOBAL_DEFAULT),
         )
     }
 }
@@ -260,6 +276,7 @@ internal class LockscreenClockGlassRefractionSettingsStore(private val context: 
             .putInt(KEY_LOCKSCREEN_CLOCK_SHADOW_STROKE_STRENGTH, value.shadowStrokeStrength)
             .putBoolean(KEY_LOCKSCREEN_CLOCK_LIQUID_GLASS, value.liquidGlass)
             .putBoolean(KEY_LOCKSCREEN_CLOCK_LIQUID_GLASS_SELECTED, value.liquidGlassSelected)
+            .putBoolean(KEY_LOCKSCREEN_CLOCK_GLASS_USE_GLOBAL, value.useGlobal)
             .apply()
     }
 }
@@ -455,6 +472,10 @@ internal fun readLockscreenClockGlassAllSettings(
         shadowStrokeStrength = shadowStrokeStrength,
         liquidGlass = liquidGlass,
         liquidGlassSelected = liquidGlassSelected,
+        useGlobal = preferences?.getBoolean(
+            KEY_LOCKSCREEN_CLOCK_GLASS_USE_GLOBAL,
+            LOCKSCREEN_CLOCK_GLASS_USE_GLOBAL_DEFAULT,
+        ) ?: LOCKSCREEN_CLOCK_GLASS_USE_GLOBAL_DEFAULT,
     ).normalized()
 }
 
