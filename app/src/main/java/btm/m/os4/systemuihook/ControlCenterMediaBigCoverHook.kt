@@ -77,11 +77,16 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
     @Volatile private var tileLayoutHasProgress = false
 
     // Static title/subtitle switch micro-animation (fade + rise), independent of the
-    // expand/collapse morph. The morph owns alpha/translation while its frames are fresh.
-    @Volatile private var lastMorphFrameAt = 0L
+    // expand/collapse morph. The morph owns alpha/translation while a transition session is
+    // active. A session runs from the first morph frame through a short settle window after
+    // onAnimComplete, so frame gaps and the post-completion relayout never misfire the
+    // fade-and-rise (the title would otherwise jump from its morph position before snapping back).
+    @Volatile private var transitionActiveUntil = 0L
     private val titleControllers =
         Collections.synchronizedMap(WeakHashMap<TextView, WeakReference<TitleEnterController>>())
     private val titleMorphGraceMs = 400L
+    // Extra hold after onAnimComplete covers the final relayout that settles the expanded card.
+    private val titleSettleGraceMs = 350L
     private val titleEventDebounceMs = 140L
     private val titleEnterDurationMs = 240L
     private val titleEnterShiftDp = 7f
@@ -595,6 +600,10 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
                     state.transition = null
                     if (shouldUseBigCover(content)) {
                         resetAnimatedViewStates(delegate, state, call(animator, "isExpanded") == true)
+                        // Hold suppression through the final settle relayout before allowing any
+                        // static title switch animation to fire.
+                        transitionActiveUntil =
+                            SystemClock.uptimeMillis() + titleSettleGraceMs
                     }
                     result
                 }
@@ -644,7 +653,6 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
     }
 
     private fun resetAnimatedViewStates(delegate: Any, state: PanelState, expanded: Boolean) {
-        lastMorphFrameAt = 0L
         listOf("getTitleView", "getSubtitleView", "getNoPlayView").forEach { getter ->
             (call(delegate, getter) as? TextView)?.let(::cancelTitleChangeAnimation)
         }
@@ -790,11 +798,8 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
             onLayoutMaybeChanged()
         }
 
-        private fun morphActive(): Boolean {
-            val frameAt = lastMorphFrameAt
-            return frameAt != 0L &&
-                SystemClock.uptimeMillis() - frameAt < titleMorphGraceMs
-        }
+        private fun morphActive(): Boolean =
+            SystemClock.uptimeMillis() < transitionActiveUntil
 
         private fun onContentMaybeChanged() {
             val text = view.text?.toString().orEmpty()
@@ -882,10 +887,11 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
         isCollapsing: Boolean,
     ) {
         val nowFrame = SystemClock.uptimeMillis()
-        val morphWasActive = lastMorphFrameAt != 0L &&
-            nowFrame - lastMorphFrameAt < titleMorphGraceMs
-        lastMorphFrameAt = nowFrame
-        if (!morphWasActive) cancelAllTitleChangeAnimations()
+        val wasActive = nowFrame < transitionActiveUntil
+        // Each morph frame extends the active session through the grace window, covering frame
+        // gaps so the title fade-and-rise stays suppressed while the card is still moving.
+        transitionActiveUntil = nowFrame + titleMorphGraceMs
+        if (!wasActive) cancelAllTitleChangeAnimations()
         val geometry = transition.geometry
         val fromContent = geometry.fromContent ?: return
         val toContent = geometry.toContent ?: return
