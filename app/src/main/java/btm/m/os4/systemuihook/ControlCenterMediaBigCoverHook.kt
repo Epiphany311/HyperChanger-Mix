@@ -2,6 +2,8 @@
 // Copyright 2026 btm_m
 package btm.m.os4.systemuihook
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.content.SharedPreferences
@@ -17,13 +19,17 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.animation.DecelerateInterpolator
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -69,6 +75,16 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
     @Volatile private var immersiveTextColorMode = CC_MEDIA_TEXT_COLOR_OFF
     @Volatile private var tileLayoutEnabled = false
     @Volatile private var tileLayoutHasProgress = false
+
+    // Static title/subtitle switch micro-animation (fade + rise), independent of the
+    // expand/collapse morph. The morph owns alpha/translation while its frames are fresh.
+    @Volatile private var lastMorphFrameAt = 0L
+    private val titleControllers =
+        Collections.synchronizedMap(WeakHashMap<TextView, WeakReference<TitleEnterController>>())
+    private val titleMorphGraceMs = 400L
+    private val titleEventDebounceMs = 140L
+    private val titleEnterDurationMs = 240L
+    private val titleEnterShiftDp = 7f
 
     private data class ConstraintSnapshot(
         val width: Int,
@@ -628,6 +644,10 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
     }
 
     private fun resetAnimatedViewStates(delegate: Any, state: PanelState, expanded: Boolean) {
+        lastMorphFrameAt = 0L
+        listOf("getTitleView", "getSubtitleView", "getNoPlayView").forEach { getter ->
+            (call(delegate, getter) as? TextView)?.let(::cancelTitleChangeAnimation)
+        }
         val toTitleSize = (call(delegate, "getToTitleFontSize") as? Float) ?: 0f
         val toSubSize = (call(delegate, "getToSubtitleFontSize") as? Float) ?: 0f
         val toNoPlaySize = (call(delegate, "getToNoPlayFontSize") as? Float) ?: 0f
@@ -704,6 +724,150 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
         }
     }
 
+    // ---- Static title/subtitle switch micro-animation (fade + rise), independent of morph ----
+
+    private fun ensureTitleChangeAnimations(vararg views: TextView?) {
+        views.filterNotNull().forEach { tv ->
+            synchronized(titleControllers) {
+                if (titleControllers.containsKey(tv)) return@forEach
+                val controller = TitleEnterController(tv) { enabled }
+                titleControllers[tv] = WeakReference(controller)
+                tv.addTextChangedListener(controller)
+                tv.addOnLayoutChangeListener(controller)
+            }
+        }
+    }
+
+    private fun cancelTitleChangeAnimation(tv: TextView) {
+        val controller = synchronized(titleControllers) { titleControllers[tv]?.get() } ?: return
+        controller.cancel()
+    }
+
+    private fun cancelAllTitleChangeAnimations() {
+        synchronized(titleControllers) {
+            titleControllers.values.forEach { it.get()?.cancel() }
+        }
+    }
+
+    /**
+     * Plays a short fade-and-rise whenever a title/subtitle text changes or a hidden label
+     * (e.g. "暂无播放") becomes visible while the panel is static. Suppressed while the
+     * expand/collapse morph is driving alpha/translation so the two never fight.
+     */
+    private inner class TitleEnterController(
+        private val view: TextView,
+        private val enabledProvider: () -> Boolean,
+    ) : TextWatcher, View.OnLayoutChangeListener {
+        private var lastText: String? = view.text?.toString()
+        private var lastVisible: Boolean = view.visibility == View.VISIBLE
+        private var lastEventAt = 0L
+        private var animator: ValueAnimator? = null
+
+        fun cancel() {
+            animator?.cancel()
+            animator = null
+            view.translationY = 0f
+        }
+
+        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+
+        override fun afterTextChanged(s: Editable?) {
+            onContentMaybeChanged()
+        }
+
+        override fun onLayoutChange(
+            v: View?,
+            left: Int,
+            top: Int,
+            right: Int,
+            bottom: Int,
+            oldLeft: Int,
+            oldTop: Int,
+            oldRight: Int,
+            oldBottom: Int,
+        ) {
+            onLayoutMaybeChanged()
+        }
+
+        private fun morphActive(): Boolean {
+            val frameAt = lastMorphFrameAt
+            return frameAt != 0L &&
+                SystemClock.uptimeMillis() - frameAt < titleMorphGraceMs
+        }
+
+        private fun onContentMaybeChanged() {
+            val text = view.text?.toString().orEmpty()
+            val visible = view.visibility == View.VISIBLE
+            if (morphActive()) {
+                if (animator?.isRunning == true) cancel()
+                lastText = text
+                lastVisible = visible
+                return
+            }
+            val textChanged = text != lastText
+            lastText = text
+            if (!visible) {
+                lastVisible = false
+                return
+            }
+            val becameVisible = !lastVisible
+            lastVisible = true
+            if (!textChanged && !becameVisible) return
+            requestEnter()
+        }
+
+        private fun onLayoutMaybeChanged() {
+            val visible = view.visibility == View.VISIBLE
+            if (morphActive()) {
+                if (animator?.isRunning == true) cancel()
+                lastVisible = visible
+                return
+            }
+            val becameVisible = visible && !lastVisible
+            lastVisible = visible
+            if (!visible || !becameVisible) return
+            requestEnter()
+        }
+
+        private fun requestEnter() {
+            if (!enabledProvider() || morphActive()) return
+            if (view.visibility != View.VISIBLE) return
+            if (view.width <= 0 || view.height <= 0) {
+                view.post {
+                    if (view.visibility == View.VISIBLE && view.width > 0 && view.height > 0) {
+                        requestEnter()
+                    }
+                }
+                return
+            }
+            val now = SystemClock.uptimeMillis()
+            // Merge the text-change and visibility-change callbacks fired by one song switch.
+            if (now - lastEventAt < titleEventDebounceMs && animator?.isRunning == true) return
+            lastEventAt = now
+            animator?.cancel()
+            val shift = titleEnterShiftDp * view.resources.displayMetrics.density
+            val animation = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = titleEnterDurationMs
+                interpolator = DecelerateInterpolator(1.4f)
+                addUpdateListener { anim ->
+                    val progress = anim.animatedValue as Float
+                    view.alpha = 0.35f + 0.65f * progress
+                    view.translationY = (1f - progress) * shift
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        view.alpha = 1f
+                        view.translationY = 0f
+                        if (animator === animation) animator = null
+                    }
+                })
+            }
+            animator = animation
+            animation.start()
+        }
+    }
+
     /**
      * Seamless element-by-element morph between ANY Control Center media tile layout (stock 2x2 or
      * custom 1x1 / 2x1 / 1x2 / 3x1 / 4x1 / 2x3 / 3x2 / 4x2 / 3x3 / 4x3) and our big-cover card.
@@ -717,6 +881,11 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
         alphaDeviceIcon: Float,
         isCollapsing: Boolean,
     ) {
+        val nowFrame = SystemClock.uptimeMillis()
+        val morphWasActive = lastMorphFrameAt != 0L &&
+            nowFrame - lastMorphFrameAt < titleMorphGraceMs
+        lastMorphFrameAt = nowFrame
+        if (!morphWasActive) cancelAllTitleChangeAnimations()
         val geometry = transition.geometry
         val fromContent = geometry.fromContent ?: return
         val toContent = geometry.toContent ?: return
@@ -1357,6 +1526,7 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
         val title = find(header, "title") as? TextView
         val titleNoPlay = find(header, "title_no_play_back_history") as? TextView
         val subtitle = find(header, "subtitle") as? TextView
+        ensureTitleChangeAnimations(title, titleNoPlay, subtitle)
         val audioContainer = find(header, "container_audio")
         val videoContainer = find(header, "container_video")
         val progressContainer = find(header, "container_progress")
@@ -1782,16 +1952,19 @@ internal class ControlCenterMediaBigCoverHook(private val module: XposedModule) 
             badge.visibility = stock.appIconContainerVisibility
         }
         (find(header, "title") as? TextView)?.let { tv ->
+            cancelTitleChangeAnimation(tv)
             tv.gravity = stock.titleGravity
             tv.setShadowLayer(0f, 0f, 0f, 0)
             stock.title?.let { restoreConstraint(tv, it) }
         }
         (find(header, "title_no_play_back_history") as? TextView)?.let { tv ->
+            cancelTitleChangeAnimation(tv)
             tv.gravity = stock.titleNoPlayGravity
             tv.setShadowLayer(0f, 0f, 0f, 0)
             stock.titleNoPlay?.let { restoreConstraint(tv, it) }
         }
         (find(header, "subtitle") as? TextView)?.let { tv ->
+            cancelTitleChangeAnimation(tv)
             tv.gravity = stock.subtitleGravity
             tv.setShadowLayer(0f, 0f, 0f, 0)
             stock.subtitle?.let { restoreConstraint(tv, it) }
