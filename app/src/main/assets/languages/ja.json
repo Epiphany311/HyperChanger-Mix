@@ -4175,10 +4175,6 @@
   "lockscreenClockLiquidGlassTitle": "リキッドガラス",
   "lockscreen_clock_liquid_glass": "リキッドガラス時計",
   "lockscreen_clock_liquid_glass_summary": "有効にすると、ロック画面の時計エディターの「効果」に元の「ガラス」を残したまま「リキッドガラス」オプションを追加し、透明度・屈折・ハイライトを調整できます",
-  "lockscreen_clock_glass_use_global": "標準ガラスにグローバル柔光ガラス設定を使用",
-  "lockscreen_clock_glass_use_global_summary": "オンにすると、ロック画面の大時計の標準「ガラス」素材が「柔光ガラス参数」（屈折・ハイライト・明るさ・彩度・エッジなど）に統一され、時計エディターの屈折/ハイライトスライダーは無効になります。オフにすると個別に調整できます。リキッドガラス素材には影響しません。柔光ガラス参数ページの全体スイッチが有効な場合のみ動作し、無効時は時計ローカルの設定を使用します。",
-  "lockscreen_clock_glass_global_params": "グローバル柔光ガラス参数を調整",
-  "lockscreen_clock_glass_global_params_summary": "柔光ガラス参数ページを開き、屈折・ハイライト・素材の詳細を統一して調整します",
   "lockscreen_clock_tilt_3d": "3D 傾斜時計",
   "lockscreen_clock_tilt_3d_summary": "3D 傾斜時計フックを有効にし、システムロック画面の時計編集フォントタブにスイッチと角度調整スライダーを注入します。各壁紙ごとのオン／オフ状態には影響しません。"
 }

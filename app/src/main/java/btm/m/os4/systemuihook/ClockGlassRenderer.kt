@@ -21,7 +21,6 @@ internal class ClockGlassRenderer(
     loader: ClassLoader,
     private val opticsProvider: () -> ClockGlassOptics = { ClockGlassOptics() },
     private val report: (Throwable) -> Unit,
-    private val globalGlassProvider: () -> SoftGlassSettings? = { null },
 ) {
     private val controller = loader.loadClass("com.miui.clock.MiuiClockController")
     private val clock = loader.loadClass("com.miui.clock.MiuiClockController\$IClockView")
@@ -207,12 +206,6 @@ internal class ClockGlassRenderer(
         if (opacity != null && opacity in 0f..1f) {
             base[5] = 1f + opacity * 0.5f
             base[17] = 1.5f - opacity * 1.1f
-        }
-        // When the global soft-glass recipe owns the clock material, the unified
-        // percentage adjustments replace the local refraction/highlight absolutes.
-        val global = globalGlassProvider()
-        if (global != null) {
-            return tuneClockGlass(base, global)
         }
         val optics = opticsProvider()
         base[28] = optics.highlight

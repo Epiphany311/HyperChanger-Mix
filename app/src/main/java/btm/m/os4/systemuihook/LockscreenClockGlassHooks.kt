@@ -17,10 +17,8 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.provider.Settings
 import android.util.AttributeSet
-import android.util.Log
 import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.View
@@ -459,10 +457,6 @@ internal class LockscreenClockGlassHooks(private val module: HyperSystemUiModule
     private val shadowStrengthSeekBars = Collections.synchronizedMap(WeakHashMap<View, SeekBar>())
     private val glassSliderTitles =
         Collections.synchronizedMap(WeakHashMap<View, TextView>())
-    @Volatile private var lastGlobalDiagMs = 0L
-    @Volatile private var lastGlobalDiagSig = ""
-    private val lastGlobalApplySig =
-        Collections.synchronizedMap(WeakHashMap<View, String>())
     private val pendingPersistRunnables = HashMap<String, Runnable>()
 
     @Volatile private var liveGlassSettings: LockscreenClockGlassRefractionSettings? = null
@@ -472,13 +466,6 @@ internal class LockscreenClockGlassHooks(private val module: HyperSystemUiModule
     @Volatile private var suppressShadowSwitchCallback = false
     private var prefChangeListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var observedContext: Context? = null
-    private var globalGlassRuntime: SoftGlassRuntimeSettings? = null
-
-    // Per-TimeView snapshot of the system glass recipe captured on first apply. Every
-    // global tune is recomputed from this baseline so repeated onDraw/refresh calls never
-    // stack percentage adjustments; the field array reference itself is mutated in place.
-    private val nativeGlassBaseline =
-        Collections.synchronizedMap(WeakHashMap<View, FloatArray>())
 
     @Synchronized
     fun install(loader: ClassLoader, prefs: SharedPreferences, editor: Boolean) {
@@ -487,25 +474,12 @@ internal class LockscreenClockGlassHooks(private val module: HyperSystemUiModule
             syncFromExternalDraw(ctx, prefs)
         }
         fun enabled() = prefs.getBoolean(CLOCK_GLASS_LIMIT_KEY, false)
-        globalGlassRuntime = SoftGlassRuntimeSettings(prefs) {
-            mainHandler.post {
-                runCatching {
-                    val current = liveGlassSettings
-                        ?: readLockscreenClockGlassAllSettings(observedContext, prefs)
-                    refreshAllGlassClocks(current.toOptics(), forceInvalidate = true)
-                    syncAllGlassSeekBars(current)
-                }
-            }
-        }
         part("clock rendering") {
             val renderer = ClockGlassRenderer(
                 loader = loader,
                 opticsProvider = { currentGlassSettings(observedContext, prefs).toOptics() },
                 report = {
                     HookModuleLogger.log(module, ModuleLog.WARN, "ClockGlass", "Cannot apply clock glass", it)
-                },
-                globalGlassProvider = {
-                    resolveGlobalGlass(currentGlassSettings(observedContext, prefs))
                 },
             )
             renderer.install(::enabled, ::bind)
@@ -839,12 +813,6 @@ internal class LockscreenClockGlassHooks(private val module: HyperSystemUiModule
             if (forceInvalidate) view.invalidate()
             return
         }
-        val global = resolveGlobalGlass(liveGlassSettings)
-        if (global != null) {
-            val changed = applyGlobalGlassToTimeView(view, data, global, invalidate || forceInvalidate)
-            if (!changed && forceInvalidate) view.invalidate()
-            return
-        }
         val changed =
             data[HIGHLIGHT_SLOT] != optics.highlight ||
                 data[REFRACTION_SLOT] != optics.refractionIor
@@ -860,126 +828,10 @@ internal class LockscreenClockGlassHooks(private val module: HyperSystemUiModule
         }
     }
 
-    private fun resolveGlobalGlass(
-        settings: LockscreenClockGlassRefractionSettings?,
-    ): SoftGlassSettings? {
-        // A null settings cache means it is not warm yet; default to following global.
-        if (settings?.useGlobal == false) {
-            diagGlobalGlass(settings, null, "useGlobalOff")
-            return null
-        }
-        // The self-drawn liquid-glass material uses its own refraction/highlight optics and is
-        // not driven by the 42-slot MiGlass recipe; keep its local sliders authoritative.
-        if (settings?.isLiquidGlassActive == true) {
-            diagGlobalGlass(settings, null, "liquidMaterial")
-            return null
-        }
-        val runtime = globalGlassRuntime
-        if (runtime == null) {
-            diagGlobalGlass(settings, null, "runtimeNull")
-            return null
-        }
-        val global = runCatching { runtime.settings }.getOrNull()
-        if (global == null) {
-            diagGlobalGlass(settings, null, "readFail")
-            return null
-        }
-        if (!global.enabled) {
-            diagGlobalGlass(settings, global, "masterOff")
-            return null
-        }
-        diagGlobalGlass(settings, global, "active")
-        return global
-    }
-
-    /**
-     * The editor refraction/highlight sliders are owned by the global recipe only for the
-     * stock "glass" material while the global master switch is on. Liquid glass and a disabled
-     * global master keep the local sliders fully editable and fully opaque.
-     */
-    private fun isStandardGlassGlobalOwned(
-        settings: LockscreenClockGlassRefractionSettings?,
-    ): Boolean = resolveGlobalGlass(settings) != null
-
-    private fun diagGlobalGlass(
-        settings: LockscreenClockGlassRefractionSettings?,
-        global: SoftGlassSettings?,
-        reason: String,
-    ) {
-        val now = SystemClock.uptimeMillis()
-        val nonzero = global?.adjustments?.filterValues { it != 0 }?.entries
-            ?.joinToString(",") { "${it.key}=${it.value}" }.orEmpty()
-        val sig = "$reason|useGlobal=${settings?.useGlobal}|liquid=${settings?.isLiquidGlassActive}" +
-            "|runtime=${globalGlassRuntime != null}|enabled=${global?.enabled}|$nonzero"
-        if (now - lastGlobalDiagMs < 2000L && sig == lastGlobalDiagSig) return
-        lastGlobalDiagMs = now
-        lastGlobalDiagSig = sig
-        Log.i(
-            "HyperChanger",
-            "clock-glass-global reason=$reason useGlobal=${settings?.useGlobal} " +
-                "liquid=${settings?.isLiquidGlassActive} runtime=${globalGlassRuntime != null} " +
-                "enabled=${global?.enabled} adjustments=[$nonzero]",
-        )
-    }
-
-    private fun updateGlassSliderTitle(container: View, kind: GlassSliderKind, owned: Boolean) {
+    private fun updateGlassSliderTitle(container: View, kind: GlassSliderKind) {
         val title = glassSliderTitles[container] ?: return
         val base = localizedGlassSliderLabel(title.context, kind)
-        val suffix = if (owned) {
-            UnlockIslandRuntime.tr(
-                title.context,
-                "lockscreen_clock_glass_follow_global_suffix",
-                "（跟随全局）",
-            )
-        } else {
-            ""
-        }
-        val text = base + suffix
-        if (title.text?.toString() != text) title.text = text
-    }
-
-    private fun applyGlobalGlassToTimeView(
-        view: View,
-        data: FloatArray,
-        global: SoftGlassSettings,
-        invalidate: Boolean,
-    ): Boolean {
-        val baseline = synchronized(nativeGlassBaseline) {
-            nativeGlassBaseline[view] ?: data.copyOf().also { nativeGlassBaseline[view] = it }
-        }
-        val target = if (baseline.size >= 42) {
-            tuneClockGlass(baseline, global)
-        } else {
-            // Legacy short arrays only carry the two optical slots.
-            baseline.copyOf().also { short ->
-                val lightDelta = global.adjustments["light"] ?: 0
-                val refractionDelta = global.adjustments["refraction"] ?: 0
-                if (short.size > HIGHLIGHT_SLOT && short[HIGHLIGHT_SLOT] != 0f) {
-                    short[HIGHLIGHT_SLOT] = short[HIGHLIGHT_SLOT] * (1f + lightDelta / 100f)
-                }
-                if (short.size > REFRACTION_SLOT && short[REFRACTION_SLOT] != 0f) {
-                    short[REFRACTION_SLOT] = short[REFRACTION_SLOT] * (1f + refractionDelta / 100f)
-                }
-            }
-        }
-        var changed = false
-        val count = minOf(target.size, data.size)
-        for (i in 0 until count) {
-            if (data[i] != target[i]) {
-                data[i] = target[i]
-                changed = true
-            }
-        }
-        val diagSig = "changed=$changed size=${target.size} " +
-            "hl=${data.getOrNull(HIGHLIGHT_SLOT)} refr=${data.getOrNull(REFRACTION_SLOT)} " +
-            "baseHl=${baseline.getOrNull(HIGHLIGHT_SLOT)} baseRefr=${baseline.getOrNull(REFRACTION_SLOT)} " +
-            "nonzero=${global.adjustments.filterValues { it != 0 }.keys.joinToString(",")}"
-        if (lastGlobalApplySig[view] != diagSig) {
-            lastGlobalApplySig[view] = diagSig
-            Log.i("HyperChanger", "clock-glass-global apply ${view.javaClass.name} $diagSig")
-        }
-        if (changed && invalidate) view.invalidate()
-        return changed
+        if (title.text?.toString() != base) title.text = base
     }
 
     private fun refreshAllGlassClocks(
@@ -1137,12 +989,9 @@ internal class LockscreenClockGlassHooks(private val module: HyperSystemUiModule
         val entries = synchronized(glassSeekBars) { glassSeekBars.entries.toList() }
         for ((container, pair) in entries) {
             val (kind, sb) = pair
-            val globalOwned = isStandardGlassGlobalOwned(settings)
-            sb.isEnabled = !globalOwned
-            // Keep the row visible and legible; only dim it slightly while globally owned.
-            container.alpha = if (globalOwned) 0.62f else 1f
-            updateGlassSliderTitle(container, kind, globalOwned)
-            if (globalOwned) continue
+            sb.isEnabled = true
+            container.alpha = 1f
+            updateGlassSliderTitle(container, kind)
             val target = kind.read(settings)
             if (container.visibility == View.VISIBLE && sb.progress != target) {
                 sb.progress = target
@@ -1657,12 +1506,11 @@ internal class LockscreenClockGlassHooks(private val module: HyperSystemUiModule
                 glassSeekBars[injected] = kind to injectedSeekBar
             }
 
-            val globalOwned = isStandardGlassGlobalOwned(settings)
-            injectedSeekBar.isEnabled = !globalOwned
-            injected.alpha = if (globalOwned) 0.62f else 1f
-            updateGlassSliderTitle(injected, kind, globalOwned)
+            injectedSeekBar.isEnabled = true
+            injected.alpha = 1f
+            updateGlassSliderTitle(injected, kind)
             injected.visibility = transparencySlider.visibility
-            if (injected.visibility == View.VISIBLE && !globalOwned) {
+            if (injected.visibility == View.VISIBLE) {
                 val target = kind.read(settings)
                 if (injectedSeekBar.progress != target) {
                     injectedSeekBar.progress = target
@@ -1698,7 +1546,6 @@ internal class LockscreenClockGlassHooks(private val module: HyperSystemUiModule
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (!fromUser) return
-                if (isStandardGlassGlobalOwned(currentGlassSettings(appContext, prefs))) return
                 val clamped = progress.coerceIn(
                     LOCKSCREEN_CLOCK_GLASS_REFRACTION_MIN,
                     LOCKSCREEN_CLOCK_GLASS_REFRACTION_MAX,
@@ -1712,7 +1559,6 @@ internal class LockscreenClockGlassHooks(private val module: HyperSystemUiModule
             override fun onStartTrackingTouch(sb: SeekBar?) {}
 
             override fun onStopTrackingTouch(sb: SeekBar?) {
-                if (isStandardGlassGlobalOwned(currentGlassSettings(appContext, prefs))) return
                 val clamped = (sb?.progress ?: return).coerceIn(
                     LOCKSCREEN_CLOCK_GLASS_REFRACTION_MIN,
                     LOCKSCREEN_CLOCK_GLASS_REFRACTION_MAX,
