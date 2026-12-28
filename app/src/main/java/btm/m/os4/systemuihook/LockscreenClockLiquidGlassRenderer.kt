@@ -69,7 +69,7 @@ import kotlin.math.sqrt
  * - Fast synchronous translation-decoupled SDF with reusable scratch buffers.
  */
 internal object LockscreenClockLiquidGlassRenderer {
-    private const val MAX_SDF_TEXELS = 20f
+    private const val MAX_SDF_TEXELS = 40f
     private const val SDF_PAD_TEXELS = 12
     private const val EDITOR_CAPTURE_INTERVAL_MS = 66L
     private const val EDITOR_LIVE_REFRESH_MS = 100L
@@ -172,11 +172,15 @@ internal object LockscreenClockLiquidGlassRenderer {
             float kDot = max(dot(n, keyLight), 0.0);
             float oDot = max(dot(n, oppLight), 0.0);
             float dirSpec = pow(kDot, 3.2) + 0.35 * pow(oDot, 3.8);
-            float rimSharp = 1.0 - smoothstep(0.0, 1.45 * density, insideDist);
-            float rimTight = 1.0 - smoothstep(0.0, 3.2 * density, insideDist);
+            // Keep rim/shadow ramps at least ~1.5 SDF texels wide so a coarse distance field
+            // cannot turn the glyph edge into a stair-stepped highlight on large clocks.
+            float texelWorld = sdfSize.x / max(sdfTexSize.x, 1.0);
+            float edgeAa = max(1.0, texelWorld * 1.5);
+            float rimSharp = 1.0 - smoothstep(0.0, max(1.45 * density, edgeAa), insideDist);
+            float rimTight = 1.0 - smoothstep(0.0, max(3.2 * density, edgeAa * 1.7), insideDist);
             float hiScale = clamp(highlight, 0.0, 2.5);
             float spec = (rimSharp * (0.03 + 0.82 * dirSpec) + rimTight * 0.16 * pow(kDot, 4.5)) * hiScale;
-            float innerShadow = (1.0 - smoothstep(0.0, 2.8 * density, insideDist)) * pow(oDot, 2.2) * 0.07;
+            float innerShadow = (1.0 - smoothstep(0.0, max(2.8 * density, edgeAa * 1.5), insideDist)) * pow(oDot, 2.2) * 0.07;
 
             if (hasBackdrop > 0.5) {
                 half3 glassRgb;
@@ -1346,11 +1350,13 @@ internal object LockscreenClockLiquidGlassRenderer {
 
         val bw = bounds.width().coerceAtLeast(1f)
         val bh = bounds.height().coerceAtLeast(1f)
-        val scale = min(0.5f, 280f / max(bw, bh)).coerceAtLeast(0.18f)
+        // Keep the long edge near 640 texels (was 280) and allow 1:1 for small glyphs so large
+        // vertical clock text keeps enough distance-field resolution for smooth bevels/rims.
+        val scale = min(1.0f, 640f / max(bw, bh)).coerceAtLeast(0.12f)
         val padWorld = max(SDF_PAD_TEXELS / scale, 18f * density)
         val padTex = ceil(padWorld * scale).toInt().coerceAtLeast(SDF_PAD_TEXELS)
-        val texW = (ceil(bw * scale).toInt() + padTex * 2).coerceIn(16, 320)
-        val texH = (ceil(bh * scale).toInt() + padTex * 2).coerceIn(16, 320)
+        val texW = (ceil(bw * scale).toInt() + padTex * 2).coerceIn(16, 1024)
+        val texH = (ceil(bh * scale).toInt() + padTex * 2).coerceIn(16, 1024)
         val actualPadWorld = padTex / scale
         val originX = bounds.left - actualPadWorld
         val originY = bounds.top - actualPadWorld
@@ -1423,7 +1429,9 @@ internal object LockscreenClockLiquidGlassRenderer {
                 val xm = max(0, x - 1)
                 val xp = min(texW - 1, x + 1)
                 val idx = y * texW + x
-                val sd = signedDist[idx]
+                // Use the 3x3-smoothed distance for the encoded field too, so the rim/normal
+                // transition is not quantized to individual EDT texels on large glyphs.
+                val sd = smoothDist[idx]
                 val dx = (
                     (smoothDist[ym * texW + xp] + 2f * smoothDist[y * texW + xp] + smoothDist[yp * texW + xp]) -
                         (smoothDist[ym * texW + xm] + 2f * smoothDist[y * texW + xm] + smoothDist[yp * texW + xm])
