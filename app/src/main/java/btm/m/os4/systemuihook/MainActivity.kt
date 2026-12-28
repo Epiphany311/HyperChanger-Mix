@@ -2388,7 +2388,8 @@ private fun Shell(
                     transitionSpec = { if (moduleSearchTabSwitch) snap() else tween(280, easing = FastOutSlowInEasing) },
                     label = "mainTabBlur",
                 ) { state -> if (state == EnterExitState.Visible) 0f else 12f }
-                Box(Modifier.fillMaxSize().blur((tabBlurRadius + if (currentTab == Tab.SETTINGS) moduleSearchReveal.value else 0f).dp)) {
+                val mainBlur = tabBlurRadius + if (currentTab == Tab.SETTINGS) moduleSearchReveal.value else 0f
+                Box(Modifier.fillMaxSize().then(if (mainBlur > 0.05f) Modifier.blur(mainBlur.dp) else Modifier)) {
                     when (currentTab) {
                         Tab.CATEGORY -> CategoryHome(
                             leicaUi = cameras.leicaUi,
@@ -2727,7 +2728,7 @@ private fun BottomBar(
             translationX = shift.toPx()
             translationY = navExit * (barHeight + navInset + 24.dp).toPx() + if (liquid) .44.dp.toPx() else 0f
             alpha = 1f - navExit
-        }.blur((navExit * 10f).dp)) {
+        }.then(if (navExit * 10f > 0.05f) Modifier.blur((navExit * 10f).dp) else Modifier)) {
             val homeTabIcon = remember { MiuixIcons.Symbol.HomeScreen.toImageVector() }
             val settingsTabIcon = remember { MiuixIcons.Symbol.Settings.toImageVector() }
             val searchActionIcon = remember { MiuixIcons.Symbol.Search.toImageVector() }
@@ -4805,7 +4806,7 @@ private fun AnimatedSuggestionVisibility(visible: Boolean, content: @Composable 
         ) { state ->
             if (state == EnterExitState.Visible) 0f else 12f
         }
-        Box(Modifier.blur(exitBlurRadius.dp)) { content() }
+        Box(Modifier.then(if (exitBlurRadius > 0.05f) Modifier.blur(exitBlurRadius.dp) else Modifier)) { content() }
     }
 }
 
@@ -15857,7 +15858,7 @@ private fun PaletteColorTab(c: CameraSettings, update: ((CameraSettings) -> Came
                 PaletteStylePad(c.paletteTone, c.paletteColor) { tone, color -> update { it.copy(paletteTone = tone, paletteColor = color) } }
                 PaletteSlider(tr("风格强度", "风格强度"), c.paletteIntensity, 0f..1f, "${(c.paletteIntensity * 100).toInt()}%", defaultValue = 1f) { value -> update { it.copy(paletteIntensity = value) } }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
-                    items(paletteStyles) { style ->
+                    items(paletteStyles, key = { it.id }) { style ->
                         val selected = c.paletteFilter == style.id
                         Button(onClick = { update { it.copy(paletteFilter = style.id, paletteTone = 0f, paletteColor = 0f, paletteIntensity = 1f) } }, colors = if (selected) ButtonDefaults.buttonColorsPrimary() else ButtonDefaults.buttonColors(), modifier = Modifier.width(72.dp)) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -17103,8 +17104,7 @@ private fun OpenSource(back: () -> Unit) = AppPage(tr("\u5f00\u6e90\u4ee3\u7801\
     AppList(padding, scroll, 28) {
         item { Card(Modifier.fillMaxWidth(), cornerRadius = 26.dp, insideMargin = PaddingValues(16.dp)) { Text(tr("HyperChanger \u4f7f\u7528\u4e86\u4ee5\u4e0b\u5f00\u6e90\u9879\u76ee\u3002\u611f\u8c22\u6240\u6709\u9879\u76ee\u4f5c\u8005\u4e0e\u8d21\u732e\u8005\u3002", "HyperChanger \u4f7f\u7528\u4e86\u4ee5\u4e0b\u5f00\u6e90\u9879\u76ee\u3002\u611f\u8c22\u6240\u6709\u9879\u76ee\u4f5c\u8005\u4e0e\u8d21\u732e\u8005\u3002"), style = MiuixTheme.textStyles.body1) } }
         item { SmallTitle(tr("\u754c\u9762\u3001\u529f\u80fd\u4e0e\u5e73\u53f0", "\u754c\u9762\u3001\u529f\u80fd\u4e0e\u5e73\u53f0"), insideMargin = PaddingValues(start = 12.dp, top = 4.dp, end = 12.dp, bottom = 4.dp)) }
-        items(projects.size) { i ->
-            val item = projects[i]
+        items(projects, key = { it.url }) { item ->
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 cornerRadius = 26.dp,
@@ -17177,7 +17177,7 @@ internal fun AppPage(
         ) { it() }
     }
     Scaffold(
-        modifier = Modifier.blur(coveredBlur),
+        modifier = Modifier.then(if (coveredBlur > 0.5.dp) Modifier.blur(coveredBlur) else Modifier),
         containerColor = ComposeColor.Transparent,
         floatingToolbar = floatingToolbar,
         floatingToolbarPosition = floatingToolbarPosition,
