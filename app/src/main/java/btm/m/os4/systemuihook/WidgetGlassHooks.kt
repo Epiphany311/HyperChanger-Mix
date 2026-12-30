@@ -40,6 +40,8 @@ internal class WidgetGlassHooks(
     private val hostGuards = java.util.Collections.synchronizedMap(java.util.WeakHashMap<View, ViewTreeObserver.OnPreDrawListener>())
     private val hookedBlurClasses = java.util.Collections.synchronizedSet(mutableSetOf<Class<*>>())
     private val targetCache = java.util.Collections.synchronizedMap(java.util.WeakHashMap<View, String?>())
+    private val targetMissAt = java.util.Collections.synchronizedMap(java.util.WeakHashMap<View, Long>())
+    private val entryNameCache = java.util.Collections.synchronizedMap(java.util.WeakHashMap<View, String>())
     private val kickedHosts = java.util.Collections.synchronizedMap(java.util.WeakHashMap<View, Boolean>())
     private val lastKickMs = java.util.Collections.synchronizedMap(java.util.WeakHashMap<View, Long>())
     private val backdropLogged = java.util.Collections.synchronizedSet(mutableSetOf<String>())
@@ -245,8 +247,13 @@ internal class WidgetGlassHooks(
     private fun enabledForTarget(): Boolean = settings.glass.enabled || androidGlass
 
     private fun targetKindOf(host: View): String? {
-        // Only cache positive matches: negative results may just mean children not inflated yet.
-        targetCache[host]?.let { if (it != "NONE") return it }
+        // Positive matches are cached forever. Negative ones get a short TTL: children may still
+        // be inflating, but recomputing (Binder getAppWidgetInfo + findViewById walks) every
+        // pre-draw frame for every non-target host saturated the PA main thread during swipes.
+        targetCache[host]?.let {
+            if (it != "NONE") return it
+            if (android.os.SystemClock.uptimeMillis() - (targetMissAt[host] ?: 0L) < 2000L) return null
+        }
         val kind = runCatching {
             val id = host.javaClass.getMethod("getAppWidgetId").invoke(host) as Int
             val info = android.appwidget.AppWidgetManager.getInstance(host.context).getAppWidgetInfo(id)
@@ -268,7 +275,11 @@ internal class WidgetGlassHooks(
         }.getOrNull()
         if (kind != null) {
             targetCache[host] = kind
+            targetMissAt.remove(host)
             android.util.Log.i("WidgetGlass", "backdrop target kind=" + kind + " cls=" + host.javaClass.name + " bg=" + host.background?.javaClass?.name)
+        } else {
+            targetCache[host] = "NONE"
+            targetMissAt[host] = android.os.SystemClock.uptimeMillis()
         }
         return kind
     }
@@ -318,6 +329,10 @@ internal class WidgetGlassHooks(
     }
 
     private fun attachBackdropGuard(host: View) {
+        // A fresh RemoteViews apply may have inflated the target ids; drop both caches so the
+        // kind is re-resolved immediately instead of waiting for the negative TTL.
+        targetCache.remove(host)
+        targetMissAt.remove(host)
         val kind = targetKindOf(host) ?: return
         ensureBlurHooks(host)
         cleanHostBackdrop(host)
@@ -391,7 +406,7 @@ internal class WidgetGlassHooks(
             val now = android.os.SystemClock.uptimeMillis()
             val last = kickTimes[host] ?: 0L
             val cnt = kickCounts[host] ?: 0
-            if (host.isShown && now - last >= 1500L && cnt < 12) {
+            if (host.isShown && now - last >= 3000L && cnt < 4) {
                 kickTimes[host] = now
                 kickCounts[host] = cnt + 1
                 runCatching { samplerUpdate?.invoke(null, host) }
@@ -405,9 +420,9 @@ internal class WidgetGlassHooks(
     // continuously; TextView text, hint text, compound icons and shortcut ImageView icons stay untouched.
     private fun stripExpressInnerWhites(v: View) {
         if (isBlurLayer(v)) return
-        val entry = runCatching {
+        val entry = entryNameCache[v] ?: runCatching {
             if (v.id != View.NO_ID) v.resources.getResourceEntryName(v.id).lowercase() else ""
-        }.getOrDefault("")
+        }.getOrDefault("").also { if (it.isNotEmpty()) entryNameCache[v] = it }
         val isExpressBgRes = entry.contains("express") &&
             (entry.contains("bg") || entry.contains("search") || entry.contains("input") ||
                 entry.contains("edit") || entry.contains("box") || entry.contains("pill"))
@@ -444,9 +459,7 @@ internal class WidgetGlassHooks(
             return
         }
         if (v.background != null) v.background = null
-        if (v.backgroundTintList != null) {
-            v.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
-        }
+        if (v.backgroundTintList != null) v.backgroundTintList = null
         if (v.foreground != null) v.foreground = null
         if (v is ViewGroup) {
             for (i in 0 until v.childCount) {

@@ -265,12 +265,23 @@ internal object MiHomeWidgetGlassHooks {
         vto.addOnPreDrawListener(listener)
     }
 
+    private val cleanBviCache = Collections.synchronizedMap(WeakHashMap<View, View>())
+    private val cleanBgRootCache = Collections.synchronizedMap(WeakHashMap<View, View>())
+
     private fun applyClean(root: View) {
         runCatching {
             if (!paEnabled) return
-            val bvi: View = root.findViewById<View>(BG_IMAGE_VIEW_ID) ?: return
-            val bgRoot = if (root.getId() == ROOT_BG_VIEW_ID) root
-                else (root.findViewById<View>(ROOT_BG_VIEW_ID) ?: root)
+            var bvi = cleanBviCache[root]
+            if (bvi == null || !bvi.isAttachedToWindow) {
+                bvi = root.findViewById<View>(BG_IMAGE_VIEW_ID) ?: return
+                cleanBviCache[root] = bvi
+            }
+            var bgRoot = cleanBgRootCache[root]
+            if (bgRoot == null || !bgRoot.isAttachedToWindow) {
+                bgRoot = if (root.getId() == ROOT_BG_VIEW_ID) root
+                    else (root.findViewById<View>(ROOT_BG_VIEW_ID) ?: root)
+                cleanBgRootCache[root] = bgRoot
+            }
             if (bgRoot.background != null) bgRoot.background = null
             if (bvi.background != null) bvi.background = null
             (bvi as? android.widget.ImageView)?.let { if (it.drawable != null) it.setImageDrawable(null) }
